@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Ticket triage - serverless ML endpoint, guardrail, Lambda and IAM-authenticated API.
+Parameters:
+  Project: { Type: String }
+  ModelPackageArn:
+    Type: String
+    Description: Approved registry version to serve. Redeploy with an older approved ARN to roll back.
+  SageMakerRoleArn: { Type: String }
+  FoundationModelId:
+    Type: String
+    Default: amazon.nova-2-lite-v1:0
+  InferenceProfileId:
+    Type: String
+    Default: global.amazon.nova-2-lite-v1:0
+  EndpointInstanceType:
+    Type: String
+    Default: ""
+    AllowedValues: ["", ml.t2.medium]
+    Description: Empty uses serverless inference. An instance type runs, and bills, until the stack is deleted.
+  SimulateFmFailure:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+Conditions:
+  Serverless: !Equals [!Ref EndpointInstanceType, ""]
+Resources:
+  # No fixed names here: a new ModelPackageArn makes CloudFormation create a new
+  # Model and EndpointConfig, then update the same Endpoint to use them.
+  Model:
+    Type: AWS::SageMaker::Model
+    Properties:
+      ExecutionRoleArn: !Ref SageMakerRoleArn
+      Containers:
+        - ModelPackageName: !Ref ModelPackageArn
+  EndpointConfig:
+    Type: AWS::SageMaker::EndpointConfig
+    Properties:
+      ProductionVariants:
+        - VariantName: AllTraffic
+          ModelName: !GetAtt Model.ModelName
+          InitialVariantWeight: 1
+          ServerlessConfig: !If [Serverless, { MemorySizeInMB: 2048, MaxConcurrency: 5 }, !Ref "AWS::NoValue"]
+          InstanceType: !If [Serverless, !Ref "AWS::NoValue", !Ref EndpointInstanceType]
+          InitialInstanceCount: !If [Serverless, !Ref "AWS::NoValue", 1]
+  Endpoint:
+    Type: AWS::SageMaker::Endpoint
+    Properties:
+      EndpointName: !Sub "${Project}-priority"
+      EndpointConfigName: !GetAtt EndpointConfig.EndpointConfigName
+  Guardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Sub "${Project}-guardrail"
+      BlockedInputMessaging: "BLOCKED"
+      BlockedOutputsMessaging: "BLOCKED"
+      ContentPolicyConfig:
+        FiltersConfig:
+          - { Type: PROMPT_ATTACK, InputStrength: HIGH, OutputStrength: NONE }
+          - { Type: HATE, InputStrength: MEDIUM, OutputStrength: HIGH }
+          - { Type: INSULTS, InputStrength: LOW, OutputStrength: HIGH }
+          - { Type: SEXUAL, InputStrength: MEDIUM, OutputStrength: HIGH }
+          - { Type: VIOLENCE, InputStrength: MEDIUM, OutputStrength: HIGH }
+          - { Type: MISCONDUCT, InputStrength: MEDIUM, OutputStrength: HIGH }
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - { Type: EMAIL, Action: BLOCK }
+          - { Type: PHONE, Action: BLOCK }
+          - { Type: PASSWORD, Action: BLOCK }
+          - { Type: CREDIT_DEBIT_CARD_NUMBER, Action: BLOCK }
+          - { Type: AWS_SECRET_KEY, Action: BLOCK }
+  # Change this Description whenever the guardrail changes, so that a new version is published.
+  GuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !GetAtt Guardrail.GuardrailId
+      Description: v1
+  # Masks PII before any model sees the ticket. Separate from the guardrail above, which blocks.
+  PiiGuardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Sub "${Project}-pii-masking"
+      BlockedInputMessaging: "BLOCKED"
+      BlockedOutputsMessaging: "BLOCKED"
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - { Type: NAME, Action: ANONYMIZE }
+          - { Type: ADDRESS, Action: ANONYMIZE }
+          - { Type: EMAIL, Action: ANONYMIZE }
+          - { Type: PHONE, Action: ANONYMIZE }
+          - { Type: USERNAME, Action: ANONYMIZE }
+          - { Type: PASSWORD, Action: ANONYMIZE }
+          - { Type: PIN, Action: ANONYMIZE }
+          - { Type: CREDIT_DEBIT_CARD_NUMBER, Action: ANONYMIZE }
+          - { Type: INTERNATIONAL_BANK_ACCOUNT_NUMBER, Action: ANONYMIZE }
+          - { Type: IP_ADDRESS, Action: ANONYMIZE }
+          - { Type: AWS_ACCESS_KEY, Action: ANONYMIZE }
+          - { Type: AWS_SECRET_KEY, Action: ANONYMIZE }
+  PiiGuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !GetAtt PiiGuardrail.GuardrailId
+      Description: v1
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Auth:
+        EnableIamAuthorizer: true
+        DefaultAuthorizer: AWS_IAM
+      DefaultRouteSettings: { ThrottlingRateLimit: 5, ThrottlingBurstLimit: 10 }
+  TriageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Project}-api"
+      CodeUri: ../build/lambda
+      Handler: app.handler.handler
+      Runtime: python3.13
+      MemorySize: 512
+      Timeout: 29
+      Environment:
+        Variables:
+          ENDPOINT_NAME: !GetAtt Endpoint.EndpointName
+          FM_MODEL_ID: !Ref InferenceProfileId
+          GUARDRAIL_ID: !GetAtt Guardrail.GuardrailId
+          GUARDRAIL_VERSION: !GetAtt GuardrailVersion.Version
+          PII_GUARDRAIL_ID: !GetAtt PiiGuardrail.GuardrailId
+          PII_GUARDRAIL_VERSION: !GetAtt PiiGuardrailVersion.Version
+          SIMULATE_FM_FAILURE: !Ref SimulateFmFailure
+          MIN_CONFIDENCE: "0.6"
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: sagemaker:InvokeEndpoint
+              Resource: !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/${Project}-priority"
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/${FoundationModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${InferenceProfileId}"
+            - Effect: Allow
+              Action: bedrock:ApplyGuardrail
+              Resource: [!GetAtt Guardrail.GuardrailArn, !GetAtt PiiGuardrail.GuardrailArn]
+      Events:
+        Triage:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Path: /tickets/triage, Method: POST }
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Project}-api"
+      RetentionInDays: 7
+Outputs:
+  ApiUrl: { Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/tickets/triage" }
+  EndpointName: { Value: !GetAtt Endpoint.EndpointName }
+  ModelPackageArn: { Value: !Ref ModelPackageArn }

@@ -1,0 +1,143 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: One-time setup - artifact bucket, model registry group, SageMaker role and GitHub OIDC role.
+Parameters:
+  Project:
+    Type: String
+    Default: ticket-triage
+    AllowedPattern: "[a-z][a-z0-9-]{2,20}"
+  GitHubSubPrefix:
+    Type: String
+    Description: >-
+      Subject prefix of the repository's OIDC token. Repositories created after 15 July 2026 use
+      repo:OWNER@OWNER_ID/REPO@REPO_ID, older ones use repo:OWNER/REPO. See the README for the lookup command.
+    AllowedPattern: "repo:[^*]+/[^*]+"
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: Set this if the account already has the GitHub OIDC provider.
+Conditions:
+  CreateProvider: !Equals [!Ref ExistingOidcProviderArn, ""]
+Resources:
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${Project}-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  ModelGroup:
+    Type: AWS::SageMaker::ModelPackageGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ModelPackageGroupName: !Sub "${Project}-priority"
+      ModelPackageGroupDescription: Support ticket priority classifier
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-sagemaker"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: sagemaker.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSageMakerFullAccess"
+      Policies:
+        - PolicyName: artifacts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource: [!GetAtt ArtifactBucket.Arn, !Sub "${ArtifactBucket.Arn}/*"]
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${Project}-sagemaker"
+                Condition: { StringEquals: { "iam:PassedToService": sagemaker.amazonaws.com } }
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+  GitHubRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Project}-github"
+      MaxSessionDuration: 7200
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHubProvider, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "${GitHubSubPrefix}:ref:refs/heads/main"
+                  - !Sub "${GitHubSubPrefix}:environment:production"
+      Policies:
+        - PolicyName: train-and-deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["s3:GetObject", "s3:PutObject", "s3:ListBucket", "s3:GetBucketLocation"]
+                Resource: [!GetAtt ArtifactBucket.Arn, !Sub "${ArtifactBucket.Arn}/*"]
+              - Effect: Allow
+                Action:
+                  - cloudformation:*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Project}-app/*"
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31"
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Project}-bootstrap/*"
+              - Effect: Allow
+                Action: [sagemaker:Create*, sagemaker:Update*, sagemaker:Describe*, sagemaker:List*, sagemaker:AddTags,
+                  sagemaker:DeleteTags, sagemaker:StartPipelineExecution, sagemaker:DeleteModel, sagemaker:DeleteEndpoint,
+                  sagemaker:DeleteEndpointConfig]
+                Resource: "*"
+              - Effect: Allow
+                Action: [bedrock:CreateGuardrail, bedrock:UpdateGuardrail, bedrock:DeleteGuardrail, bedrock:GetGuardrail,
+                  bedrock:CreateGuardrailVersion, bedrock:ListGuardrails, bedrock:ListTagsForResource,
+                  bedrock:TagResource, bedrock:UntagResource]
+                Resource: "*"
+              - Effect: Allow
+                Action: lambda:*
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${Project}-*"
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:DescribeLogGroups,
+                  logs:ListTagsForResource, logs:GetDataProtectionPolicy, logs:TagResource, logs:UntagResource]
+                Resource: "*"
+              - Effect: Allow
+                Action: [apigateway:GET, apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
+                Resource: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/*"
+              - Effect: Allow
+                Action: execute-api:Invoke
+                Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:*/*/POST/tickets/triage"
+              - Effect: Allow
+                Action: [iam:CreateRole, iam:DeleteRole, iam:GetRole, iam:PutRolePolicy, iam:DeleteRolePolicy,
+                  iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:AttachRolePolicy, iam:DetachRolePolicy, iam:TagRole, iam:UntagRole]
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${Project}-app-*"
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt SageMakerRole.Arn
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${Project}-app-*"
+Outputs:
+  ArtifactBucket: { Value: !Ref ArtifactBucket }
+  SageMakerRoleArn: { Value: !GetAtt SageMakerRole.Arn }
+  GitHubRoleArn: { Value: !GetAtt GitHubRole.Arn }

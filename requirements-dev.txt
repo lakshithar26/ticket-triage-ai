@@ -1,0 +1,7 @@
+-r requirements.txt
+scikit-learn>=1.5,<1.8
+pandas>=2.2,<3
+joblib
+pytest
+moto[s3,sagemaker,sts,iam]>=5
+cfn-lint>=1.20
