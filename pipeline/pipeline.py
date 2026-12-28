@@ -16,7 +16,8 @@ from sagemaker.workflow.properties import PropertyFile
 from sagemaker.workflow.steps import ProcessingStep, TrainingStep
 
 SKLEARN_VERSION = "1.2-1"
-INSTANCE = "ml.t3.medium"  # enough for a small scikit-learn model
+INSTANCE = "ml.t3.medium"  # preparation and evaluation
+TRAINING_INSTANCE = "ml.t3.large"  # SageMaker has no ml.t3.medium training quota
 
 
 def build_pipeline(session, role, bucket, project, git_sha="local"):
@@ -40,7 +41,7 @@ def build_pipeline(session, role, bucket, project, git_sha="local"):
 
     estimator = SKLearn(
         entry_point="train.py", source_dir="ml", framework_version=SKLEARN_VERSION, py_version="py3",
-        instance_type=INSTANCE, instance_count=1, role=role, sagemaker_session=session,
+        instance_type=TRAINING_INSTANCE, instance_count=1, role=role, sagemaker_session=session,
         base_job_name=f"{project}-train", max_run=900, hyperparameters={"corrupt-labels": corrupt})
     train = TrainingStep("TrainModel", step_args=estimator.fit(
         {"train": TrainingInput(prepared("train"), content_type="text/csv")}))

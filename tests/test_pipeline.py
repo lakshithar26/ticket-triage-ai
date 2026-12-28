@@ -33,9 +33,9 @@ def test_registration_only_happens_behind_the_gate(definition):
     assert register[0]["Arguments"]["ModelApprovalStatus"] == "PendingManualApproval"
 
 
-def test_jobs_use_t3_medium(definition):
+def test_jobs_use_small_instances(definition):
     text = json.dumps(definition)
-    assert text.count('"InstanceType": "ml.t3.medium"') == 3 and "ml.m5" not in text
+    assert text.count("ml.t3.medium") == 2 and text.count("ml.t3.large") == 1
 
 
 def test_only_approved_versions_can_be_resolved():

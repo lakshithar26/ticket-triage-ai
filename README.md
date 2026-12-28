@@ -63,8 +63,8 @@ serverless inference and the Nova 2 Lite inference profile. `us-east-1` is the d
 
 ### Compute
 
-The preparation, training and evaluation jobs run on `ml.t3.medium`. Before the first run, open Service Quotas >
-Amazon SageMaker and check that these are at least 1: `ml.t3.medium for training job usage` and
+Preparation and evaluation run on `ml.t3.medium`, and training runs on `ml.t3.large`. Before the first run, open Service Quotas >
+Amazon SageMaker and check that these are at least 1: `ml.t3.large for training job usage` and
 `ml.t3.medium for processing job usage`.
 
 The endpoint is serverless by default, so it has no instance type and no idle cost. To host it on an instance
