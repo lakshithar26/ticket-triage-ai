@@ -20,7 +20,7 @@ Conditions:
 Resources:
   ArtifactBucket:
     Type: AWS::S3::Bucket
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       BucketName: !Sub "${Project}-${AWS::AccountId}-${AWS::Region}"
@@ -35,7 +35,7 @@ Resources:
         RestrictPublicBuckets: true
   ModelGroup:
     Type: AWS::SageMaker::ModelPackageGroup
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       ModelPackageGroupName: !Sub "${Project}-priority"
